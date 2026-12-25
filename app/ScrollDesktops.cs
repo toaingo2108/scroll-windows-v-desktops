@@ -6,12 +6,19 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+// Raise this before every release; release.ps1 and the updater use it.
+[assembly: System.Reflection.AssemblyVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0")]
 
 namespace ScrollDesktops
 {
@@ -36,7 +43,7 @@ namespace ScrollDesktops
 
         public static string FilePath
         {
-            get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "config.json"); }
+            get { return Path.Combine(Installer.Folder, "config.json"); }
         }
 
         public static Config Load()
@@ -76,7 +83,7 @@ namespace ScrollDesktops
             }
             catch (Exception e)
             {
-                MessageBox.Show("Không ghi được config.json. Hãy để file exe trong thư mục có quyền ghi.\n\n" + e.Message,
+                MessageBox.Show("Không ghi được config.json.\n\n" + e.Message,
                     Program.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
@@ -238,10 +245,187 @@ namespace ScrollDesktops
         }
     }
 
+    // The program runs from a per-user folder, so deleting the downloaded file
+    // loses neither the program nor its settings.
+    static class Installer
+    {
+        public static readonly string Folder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Program.Id);
+        public static readonly string ExePath = Path.Combine(Folder, Program.Id + ".exe");
+        public static readonly string OldPath = ExePath + ".old";
+        public static readonly string NewPath = ExePath + ".new";
+        static readonly string Shortcut = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs), Program.Title + ".lnk");
+        public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+        public static bool IsInstalledCopy
+        {
+            get { return string.Equals(Application.ExecutablePath, ExePath, StringComparison.OrdinalIgnoreCase); }
+        }
+
+        public static Version VersionOf(string file)
+        {
+            return new Version(FileVersionInfo.GetVersionInfo(file).FileVersion);
+        }
+
+        public static void Start(string arguments)
+        {
+            ProcessStartInfo info = new ProcessStartInfo(ExePath, arguments);
+            info.UseShellExecute = false;
+            info.WorkingDirectory = Folder;
+            Process.Start(info);
+        }
+
+        // Called when started from anywhere else: install or upgrade, then hand over.
+        public static void InstallAndStart()
+        {
+            if (File.Exists(ExePath) && VersionOf(ExePath) >= Program.Version)
+            {
+                Start("");
+                return;
+            }
+
+            EventWaitHandle exit;
+            if (EventWaitHandle.TryOpenExisting(Program.ExitEvent, out exit))
+                using (exit) exit.Set(); // ask the older copy to quit
+
+            using (Mutex mutex = new Mutex(false, Program.MutexName))
+            {
+                if (!Program.Acquire(mutex, 10000))
+                {
+                    MessageBox.Show("Hãy thoát chương trình đang chạy (biểu tượng cạnh đồng hồ) rồi mở lại.", Program.Title);
+                    return;
+                }
+                Directory.CreateDirectory(Folder);
+                // The old copy may still be closing: a locked exe can be renamed, not overwritten.
+                if (File.Exists(ExePath))
+                {
+                    File.Delete(OldPath);
+                    File.Move(ExePath, OldPath);
+                }
+                File.Copy(Application.ExecutablePath, ExePath);
+                // Keep settings made by version 1.0, which stored them next to the exe.
+                string previous = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "config.json");
+                if (File.Exists(previous) && !File.Exists(Config.FilePath))
+                    File.Copy(previous, Config.FilePath);
+                mutex.ReleaseMutex();
+            }
+            Start("--installed");
+        }
+
+        // Start menu entry, so the program is easy to find again.
+        public static void CreateShortcut()
+        {
+            try
+            {
+                Type type = Type.GetTypeFromProgID("WScript.Shell");
+                object shell = Activator.CreateInstance(type);
+                object link = type.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell,
+                    new object[] { Shortcut });
+                link.GetType().InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { ExePath });
+                link.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+            }
+            catch (Exception) { } // the program works without it
+        }
+
+        public static void Uninstall()
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey))
+                key.DeleteValue(Program.Id, false);
+            File.Delete(Shortcut);
+            // A running exe cannot delete itself; let cmd do it after we quit.
+            string files = "\"" + ExePath + "\" \"" + OldPath + "\" \"" + NewPath + "\" \"" + Config.FilePath + "\"";
+            ProcessStartInfo info = new ProcessStartInfo("cmd.exe",
+                "/c ping -n 4 127.0.0.1 >nul & del /f /q " + files + " & rmdir \"" + Folder + "\"");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.WorkingDirectory = Path.GetTempPath();
+            Process.Start(info);
+        }
+    }
+
+    // Updates come from the latest GitHub release of this repository.
+    static class Updater
+    {
+        const string LatestUrl = "https://api.github.com/repos/toaingo2108/scroll-windows-v-desktops/releases/latest";
+        const string DownloadPrefix = "https://github.com/toaingo2108/scroll-windows-v-desktops/releases/download/";
+
+        public class Release
+        {
+            public string tag_name { get; set; }
+            public List<Asset> assets { get; set; }
+        }
+
+        public class Asset
+        {
+            public string name { get; set; }
+            public string browser_download_url { get; set; }
+            public string digest { get; set; }
+        }
+
+        static WebClient Client()
+        {
+            WebClient client = new WebClient();
+            client.Headers[HttpRequestHeader.UserAgent] = "ScrollDesktops"; // GitHub rejects requests without one
+            return client;
+        }
+
+        // Downloads a newer release to Installer.NewPath and returns its version,
+        // or null when this version is the latest.
+        public static Version Download()
+        {
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+            Release release;
+            using (WebClient client = Client())
+                release = new JavaScriptSerializer().Deserialize<Release>(client.DownloadString(LatestUrl));
+
+            Version latest = new Version(release.tag_name.TrimStart('v'));
+            if (latest <= Program.Version) return null;
+
+            Asset asset = release.assets.Find(delegate(Asset a) { return a.name == "ScrollDesktops.exe"; });
+            if (asset == null || !asset.browser_download_url.StartsWith(DownloadPrefix, StringComparison.Ordinal))
+                throw new InvalidDataException("Bản phát hành không có file ScrollDesktops.exe.");
+
+            using (WebClient client = Client())
+                client.DownloadFile(asset.browser_download_url, Installer.NewPath);
+
+            // Refuse a damaged file, or one that is not actually newer (that would update forever).
+            if (asset.digest != "sha256:" + Sha256(Installer.NewPath)
+                || Installer.VersionOf(Installer.NewPath) <= Program.Version)
+            {
+                File.Delete(Installer.NewPath);
+                throw new InvalidDataException("File tải về không hợp lệ.");
+            }
+            return latest;
+        }
+
+        static string Sha256(string file)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream stream = File.OpenRead(file))
+                return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+        }
+
+        // Windows lets a running exe be renamed, so swap the files and restart.
+        public static void Apply()
+        {
+            File.Delete(Installer.OldPath);
+            File.Move(Installer.ExePath, Installer.OldPath);
+            try
+            {
+                File.Move(Installer.NewPath, Installer.ExePath);
+                Installer.Start("--updated");
+            }
+            catch (Exception)
+            {
+                File.Copy(Installer.OldPath, Installer.ExePath, true);
+                throw;
+            }
+        }
+    }
+
     class TrayApp : ApplicationContext
     {
-        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string RunValue = "ScrollDesktops";
 
         readonly NotifyIcon tray = new NotifyIcon();
         readonly Control ui = new Control();
@@ -252,9 +436,12 @@ namespace ScrollDesktops
         Config config = Config.Load();
         IntPtr hook;
         int wheel;
-        bool picking;
+        bool picking, checking;
+        readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
+        readonly EventWaitHandle exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ExitEvent);
+        RegisteredWaitHandle exitWait;
 
-        public TrayApp()
+        public TrayApp(bool updated)
         {
             ui.CreateControl();
             IntPtr unused = ui.Handle;
@@ -301,15 +488,77 @@ namespace ScrollDesktops
             });
             menu.Items.Add("Nạp lại cấu hình", null, delegate { config = Config.Load(); });
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Kiểm tra cập nhật (đang dùng " + Program.Version.ToString(3) + ")", null,
+                delegate { CheckForUpdate(true); });
+            menu.Items.Add("Gỡ cài đặt...", null, delegate { Uninstall(); });
             menu.Items.Add("Thoát", null, delegate { ExitThread(); });
 
             tray.Icon = CreateIcon();
             tray.Text = Program.Title;
             tray.ContextMenuStrip = menu;
             tray.Visible = true;
-            tray.ShowBalloonTip(4000, Program.Title,
-                "Đang chạy. Đưa chuột vào góc/vùng đã chọn rồi lăn con lăn. Nhấn chuột phải vào biểu tượng để cài đặt.",
-                ToolTipIcon.Info);
+            Notify(updated
+                ? "Đã cập nhật lên phiên bản " + Program.Version.ToString(3) + "."
+                : "Đang chạy. Đưa chuột vào góc/vùng đã chọn rồi lăn con lăn. Nhấn chuột phải vào biểu tượng để cài đặt.");
+
+            // Lets a newer exe, opened by the user, replace this one.
+            exitWait = ThreadPool.RegisterWaitForSingleObject(exitEvent,
+                delegate { ui.BeginInvoke(new Action(ExitThread)); }, null, -1, true);
+
+            // First check shortly after start, then every 6 hours.
+            updateTimer.Interval = 10000;
+            updateTimer.Tick += delegate
+            {
+                updateTimer.Interval = 6 * 60 * 60 * 1000;
+                CheckForUpdate(false);
+            };
+            updateTimer.Start();
+        }
+
+        void Notify(string text)
+        {
+            tray.ShowBalloonTip(4000, Program.Title, text, ToolTipIcon.Info);
+        }
+
+        // Automatic checks stay silent when offline; a manual check reports the result.
+        void CheckForUpdate(bool manual)
+        {
+            if (checking) return;
+            checking = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Version latest = null;
+                Exception error = null;
+                try { latest = Updater.Download(); }
+                catch (Exception e) { error = e; }
+                ui.BeginInvoke(new Action(delegate { FinishUpdate(latest, error, manual); }));
+            });
+        }
+
+        void FinishUpdate(Version latest, Exception error, bool manual)
+        {
+            checking = false;
+            if (picking) return; // try again at the next check
+            if (error == null && latest != null)
+            {
+                try
+                {
+                    Updater.Apply();
+                    ExitThread();
+                    return;
+                }
+                catch (Exception e) { error = e; }
+            }
+            if (!manual) return;
+            Notify(error == null ? "Bạn đang dùng bản mới nhất." : "Không cập nhật được: " + error.Message);
+        }
+
+        void Uninstall()
+        {
+            if (MessageBox.Show("Gỡ Scroll Desktops và xoá cấu hình khỏi máy này?", Program.Title,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Installer.Uninstall();
+            ExitThread();
         }
 
         IntPtr OnMouse(int nCode, IntPtr wParam, IntPtr lParam)
@@ -365,18 +614,29 @@ namespace ScrollDesktops
 
         static bool IsStartupEnabled()
         {
-            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey))
-                return key != null && key.GetValue(RunValue) != null;
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(Installer.RunKey))
+                return key != null && key.GetValue(Program.Id) != null;
         }
 
         void ToggleStartup()
         {
-            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey))
-            {
-                if (startupItem.Checked) key.DeleteValue(RunValue, false);
-                else key.SetValue(RunValue, "\"" + Application.ExecutablePath + "\"");
-            }
+            SetStartup(!startupItem.Checked);
             startupItem.Checked = IsStartupEnabled();
+        }
+
+        static void SetStartup(bool enabled)
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(Installer.RunKey))
+            {
+                if (enabled) key.SetValue(Program.Id, "\"" + Installer.ExePath + "\"");
+                else key.DeleteValue(Program.Id, false);
+            }
+        }
+
+        // Version 1.0 registered the exe wherever it was; point that at the installed copy.
+        public static void RefreshStartup()
+        {
+            if (IsStartupEnabled()) SetStartup(true);
         }
 
         static Icon CreateIcon()
@@ -397,6 +657,8 @@ namespace ScrollDesktops
 
         protected override void ExitThreadCore()
         {
+            exitWait.Unregister(null);
+            updateTimer.Stop();
             Native.UnhookWindowsHookEx(hook);
             tray.Visible = false;
             tray.Dispose();
@@ -407,23 +669,51 @@ namespace ScrollDesktops
     static class Program
     {
         public const string Title = "Scroll Desktops";
+        public const string Id = "ScrollDesktops";
+        public const string MutexName = @"Local\" + Id;
+        public const string ExitEvent = @"Local\" + Id + ".Exit";
+        public static readonly Version Version = Assembly.GetExecutingAssembly().GetName().Version;
+
+        public static bool Acquire(Mutex mutex, int timeoutMs)
+        {
+            try { return mutex.WaitOne(timeoutMs); }
+            catch (AbandonedMutexException) { return true; }
+        }
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
-            bool first;
-            using (Mutex mutex = new Mutex(true, @"Local\ScrollDesktops", out first))
+            Native.SetProcessDPIAware(); // hook coordinates are physical pixels
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            if (!Installer.IsInstalledCopy)
             {
-                if (!first)
+                try { Installer.InstallAndStart(); }
+                catch (Exception e)
+                {
+                    MessageBox.Show("Không cài đặt được:\n\n" + e.Message, Title,
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                return;
+            }
+
+            bool updated = Array.IndexOf(args, "--updated") >= 0;
+            bool handedOver = updated || Array.IndexOf(args, "--installed") >= 0;
+            using (Mutex mutex = new Mutex(false, MutexName))
+            {
+                // After an install or update the previous process may still be closing.
+                if (!Acquire(mutex, handedOver ? 10000 : 0))
                 {
                     MessageBox.Show("Chương trình đang chạy rồi (xem biểu tượng cạnh đồng hồ).", Title);
                     return;
                 }
-                Native.SetProcessDPIAware(); // hook coordinates are physical pixels
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayApp());
-                GC.KeepAlive(mutex);
+                try { File.Delete(Installer.OldPath); }
+                catch (Exception) { } // still locked; removed next time
+                Installer.CreateShortcut();
+                TrayApp.RefreshStartup();
+                Application.Run(new TrayApp(updated));
+                mutex.ReleaseMutex();
             }
         }
     }

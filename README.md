@@ -14,8 +14,11 @@ See https://medium.com/p/cbb659435849 for the background.
    - chạy cùng Windows
    - mở / nạp lại cấu hình, thoát
 
-Cấu hình được lưu trong `config.json` cạnh file exe (tự tạo ở lần chạy đầu).
-`cooldownMs` là khoảng nghỉ tối thiểu giữa hai lần chuyển.
+Lần chạy đầu, chương trình tự chép vào `%LOCALAPPDATA%\ScrollDesktops` và tạo lối tắt trong Start menu,
+nên có thể xoá file exe đã tải về. Cấu hình là `config.json` trong thư mục đó (menu **Mở file cấu hình**).
+`cooldownMs` là khoảng nghỉ tối thiểu giữa hai lần chuyển. Muốn gỡ: menu **Gỡ cài đặt**.
+
+Chương trình tự kiểm tra GitHub Releases khi khởi động và mỗi 6 giờ, tải bản mới và tự khởi động lại.
 
 Lưu ý:
 
@@ -27,6 +30,12 @@ Lưu ý:
 ## Build
 
 Chạy `build.cmd`. Dùng trình biên dịch C# có sẵn trong Windows, kết quả nằm ở `dist\ScrollDesktops.exe`.
+
+## Phát hành bản mới
+
+1. Tăng số phiên bản ở `AssemblyVersion` và `AssemblyFileVersion` trong `app\ScrollDesktops.cs`.
+2. Commit và push.
+3. Chạy `.\release.ps1` (cần `gh` đã đăng nhập).
 
 ## Bản Python
 
