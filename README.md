@@ -10,7 +10,7 @@ See https://medium.com/p/cbb659435849 for the background.
    (Cần có ít nhất 2 desktop; tạo thêm bằng `Win+Ctrl+D`.)
 3. Nhấn chuột phải vào biểu tượng để:
    - bật/tắt
-   - đổi vùng cuộn: góc trên trái, cạnh trên, taskbar, hoặc tự kéo chọn
+   - chọn vùng cuộn (bật được nhiều vùng, có dấu tích): góc trên trái, cạnh trên, taskbar, và các vùng tự kéo chọn
    - chạy cùng Windows
    - mở / nạp lại cấu hình, thoát
 

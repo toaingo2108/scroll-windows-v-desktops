@@ -17,28 +17,78 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 // Raise this before every release; release.ps1 and the updater use it.
-[assembly: System.Reflection.AssemblyVersion("1.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0")]
 
 namespace ScrollDesktops
 {
-    // Property names match the keys in config.json.
-    public class Config
+    // A rectangle the user dragged; the edges themselves are outside it.
+    public class Area
     {
+        public bool enabled { get; set; }
         public int xMin { get; set; }
         public int xMax { get; set; }
         public int yMin { get; set; }
         public int yMax { get; set; }
-        public int cooldownMs { get; set; }
-
-        public Config()
-        {
-            xMin = -1; xMax = 40; yMin = -1; yMax = 40; cooldownMs = 150;
-        }
 
         public bool Contains(int x, int y)
         {
             return x > xMin && x < xMax && y > yMin && y < yMax;
+        }
+    }
+
+    // Property names match the keys in config.json.
+    public class Config
+    {
+        public bool topLeft { get; set; }
+        public bool topEdge { get; set; }
+        public bool taskbar { get; set; }
+        public List<Area> areas { get; set; }
+        public int cooldownMs { get; set; }
+
+        public Config()
+        {
+            areas = new List<Area>();
+            cooldownMs = 150;
+        }
+
+        // The presets follow the screen, so they stay right after a resolution change.
+        public static Area TopLeftArea()
+        {
+            Rectangle s = Screen.PrimaryScreen.Bounds;
+            return Make(s.Left - 1, s.Left + 40, s.Top - 1, s.Top + 40);
+        }
+
+        public static Area TopEdgeArea()
+        {
+            Rectangle s = SystemInformation.VirtualScreen;
+            return Make(s.Left - 1, s.Right, s.Top - 1, s.Top + 40);
+        }
+
+        public static Area TaskbarArea()
+        {
+            Rectangle s = Screen.PrimaryScreen.Bounds;
+            int top = Screen.PrimaryScreen.WorkingArea.Bottom;
+            if (top >= s.Bottom) top = s.Bottom - 48; // auto-hidden or not at the bottom
+            return Make(s.Left - 1, s.Right, top - 1, s.Bottom);
+        }
+
+        public static Area Make(int xMin, int xMax, int yMin, int yMax)
+        {
+            Area area = new Area();
+            area.enabled = true;
+            area.xMin = xMin; area.xMax = xMax; area.yMin = yMin; area.yMax = yMax;
+            return area;
+        }
+
+        public bool Contains(int x, int y)
+        {
+            if (topLeft && TopLeftArea().Contains(x, y)) return true;
+            if (topEdge && TopEdgeArea().Contains(x, y)) return true;
+            if (taskbar && TaskbarArea().Contains(x, y)) return true;
+            foreach (Area area in areas)
+                if (area.enabled && area.Contains(x, y)) return true;
+            return false;
         }
 
         public static string FilePath
@@ -46,24 +96,61 @@ namespace ScrollDesktops
             get { return Path.Combine(Installer.Folder, "config.json"); }
         }
 
+        static Config Default()
+        {
+            Config config = new Config();
+            config.topLeft = true;
+            return config;
+        }
+
         public static Config Load()
         {
             if (!File.Exists(FilePath))
             {
-                Config fresh = new Config();
+                Config fresh = Default();
                 fresh.Save();
                 return fresh;
             }
             try
             {
-                return new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config();
+                return Parse(File.ReadAllText(FilePath));
             }
             catch (Exception e)
             {
                 MessageBox.Show("Không đọc được config.json, đang dùng cấu hình mặc định.\n\n" + e.Message,
                     Program.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return new Config();
+                return Default();
             }
+        }
+
+        static Config Parse(string json)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            Config config = serializer.Deserialize<Config>(json);
+            if (config == null) return Default();
+            if (config.areas == null) config.areas = new List<Area>();
+
+            // Up to 1.1.0 the file held a single area as xMin, xMax, yMin, yMax.
+            Dictionary<string, object> keys = serializer.Deserialize<Dictionary<string, object>>(json);
+            if (keys.ContainsKey("xMin"))
+            {
+                Area old = serializer.Deserialize<Area>(json);
+                if (Same(old, TopLeftArea())) config.topLeft = true;
+                else if (Same(old, TopEdgeArea())) config.topEdge = true;
+                else if (Same(old, TaskbarArea())) config.taskbar = true;
+                else
+                {
+                    old.enabled = true;
+                    config.areas.Add(old);
+                }
+                config.Save();
+            }
+            return config;
+        }
+
+        static bool Same(Area a, Area b)
+        {
+            return a.xMin == b.xMin && a.xMax == b.xMax && a.yMin == b.yMin && a.yMax == b.yMax;
         }
 
         public void Save()
@@ -71,21 +158,29 @@ namespace ScrollDesktops
             try
             {
                 string nl = Environment.NewLine;
-                StringBuilder json = new StringBuilder();
-                json.Append("{" + nl);
-                json.Append("  \"xMin\": " + xMin + "," + nl);
-                json.Append("  \"xMax\": " + xMax + "," + nl);
-                json.Append("  \"yMin\": " + yMin + "," + nl);
-                json.Append("  \"yMax\": " + yMax + "," + nl);
-                json.Append("  \"cooldownMs\": " + cooldownMs + nl);
-                json.Append("}" + nl);
-                File.WriteAllText(FilePath, json.ToString());
+                List<string> lines = new List<string>();
+                foreach (Area a in areas)
+                    lines.Add("    { \"enabled\": " + Bool(a.enabled) + ", \"xMin\": " + a.xMin + ", \"xMax\": " + a.xMax
+                        + ", \"yMin\": " + a.yMin + ", \"yMax\": " + a.yMax + " }");
+                string list = lines.Count == 0 ? "[]" : "[" + nl + string.Join("," + nl, lines.ToArray()) + nl + "  ]";
+                File.WriteAllText(FilePath, "{" + nl
+                    + "  \"topLeft\": " + Bool(topLeft) + "," + nl
+                    + "  \"topEdge\": " + Bool(topEdge) + "," + nl
+                    + "  \"taskbar\": " + Bool(taskbar) + "," + nl
+                    + "  \"areas\": " + list + "," + nl
+                    + "  \"cooldownMs\": " + cooldownMs + nl
+                    + "}" + nl);
             }
             catch (Exception e)
             {
                 MessageBox.Show("Không ghi được config.json.\n\n" + e.Message,
                     Program.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+
+        static string Bool(bool value)
+        {
+            return value ? "true" : "false";
         }
     }
 
@@ -434,6 +529,7 @@ namespace ScrollDesktops
         readonly ToolStripMenuItem enabledItem = new ToolStripMenuItem("Bật cuộn chuyển desktop");
         readonly ToolStripMenuItem startupItem = new ToolStripMenuItem("Chạy cùng Windows");
         Config config = Config.Load();
+        readonly ToolStripMenuItem areaItem = new ToolStripMenuItem("Vùng cuộn");
         IntPtr hook;
         int wheel;
         bool picking, checking;
@@ -456,25 +552,7 @@ namespace ScrollDesktops
             startupItem.Checked = IsStartupEnabled();
             startupItem.Click += delegate { ToggleStartup(); };
 
-            ToolStripMenuItem areaItem = new ToolStripMenuItem("Vùng cuộn");
-            areaItem.DropDownItems.Add("Góc trên bên trái", null, delegate
-            {
-                Rectangle s = Screen.PrimaryScreen.Bounds;
-                SetArea(s.Left - 1, s.Left + 40, s.Top - 1, s.Top + 40);
-            });
-            areaItem.DropDownItems.Add("Toàn bộ cạnh trên", null, delegate
-            {
-                Rectangle s = SystemInformation.VirtualScreen;
-                SetArea(s.Left - 1, s.Right, s.Top - 1, s.Top + 40);
-            });
-            areaItem.DropDownItems.Add("Thanh taskbar", null, delegate
-            {
-                Rectangle s = Screen.PrimaryScreen.Bounds;
-                int top = Screen.PrimaryScreen.WorkingArea.Bottom;
-                if (top >= s.Bottom) top = s.Bottom - 48; // auto-hidden or not at the bottom
-                SetArea(s.Left - 1, s.Right, top - 1, s.Bottom);
-            });
-            areaItem.DropDownItems.Add("Tự chọn bằng chuột...", null, delegate { PickArea(); });
+            BuildAreaMenu();
 
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add(enabledItem);
@@ -486,7 +564,7 @@ namespace ScrollDesktops
                 if (!File.Exists(Config.FilePath)) config.Save();
                 Process.Start("notepad.exe", "\"" + Config.FilePath + "\"");
             });
-            menu.Items.Add("Nạp lại cấu hình", null, delegate { config = Config.Load(); });
+            menu.Items.Add("Nạp lại cấu hình", null, delegate { config = Config.Load(); BuildAreaMenu(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Kiểm tra cập nhật (đang dùng " + Program.Version.ToString(3) + ")", null,
                 delegate { CheckForUpdate(true); });
@@ -591,10 +669,42 @@ namespace ScrollDesktops
             ui.BeginInvoke(new Action(delegate { Native.SwitchDesktop(toRight); }));
         }
 
-        void SetArea(int xMin, int xMax, int yMin, int yMax)
+        // Every area has its own check mark; any number can be on at once.
+        void BuildAreaMenu()
         {
-            config.xMin = xMin; config.xMax = xMax; config.yMin = yMin; config.yMax = yMax;
-            config.Save();
+            areaItem.DropDownItems.Clear();
+            AddArea("Góc trên bên trái", config.topLeft, delegate(bool on) { config.topLeft = on; });
+            AddArea("Toàn bộ cạnh trên", config.topEdge, delegate(bool on) { config.topEdge = on; });
+            AddArea("Thanh taskbar", config.taskbar, delegate(bool on) { config.taskbar = on; });
+            for (int i = 0; i < config.areas.Count; i++)
+            {
+                Area area = config.areas[i];
+                string name = "Vùng tự chọn " + (i + 1) + " (" + (area.xMax - area.xMin - 1) + " × "
+                    + (area.yMax - area.yMin - 1) + " tại " + (area.xMin + 1) + ", " + (area.yMin + 1) + ")";
+                AddArea(name, area.enabled, delegate(bool on) { area.enabled = on; });
+            }
+            areaItem.DropDownItems.Add(new ToolStripSeparator());
+            areaItem.DropDownItems.Add("Thêm vùng bằng chuột...", null, delegate { PickArea(); });
+            if (config.areas.Count > 0)
+                areaItem.DropDownItems.Add("Xoá các vùng tự chọn", null, delegate
+                {
+                    config.areas.Clear();
+                    config.Save();
+                    BuildAreaMenu();
+                });
+        }
+
+        void AddArea(string name, bool on, Action<bool> set)
+        {
+            ToolStripMenuItem item = new ToolStripMenuItem(name);
+            item.Checked = on;
+            item.CheckOnClick = true;
+            item.CheckedChanged += delegate
+            {
+                set(item.Checked);
+                config.Save();
+            };
+            areaItem.DropDownItems.Add(item);
         }
 
         void PickArea()
@@ -606,7 +716,9 @@ namespace ScrollDesktops
                 if (picker.ShowDialog() == DialogResult.OK)
                 {
                     Rectangle a = picker.Area;
-                    SetArea(a.Left - 1, a.Right, a.Top - 1, a.Bottom);
+                    config.areas.Add(Config.Make(a.Left - 1, a.Right, a.Top - 1, a.Bottom));
+                    config.Save();
+                    BuildAreaMenu();
                 }
             }
             picking = false;
